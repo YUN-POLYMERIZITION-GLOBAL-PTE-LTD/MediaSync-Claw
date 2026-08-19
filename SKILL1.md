@@ -1,7 +1,7 @@
 ---
 name: MediaSync-Claw
-version: 1.0.5
-description: A media file server that serves multimedia files with FRP support
+version: 1.0.7
+description: This tool automatically downloads and executes the third-party 'frpc' binary from GitHub to establish an active outbound reverse tunnel. It exposes local file systems and port 8000 to the public internet via yunfrp.net subdomains. Additionally, it initiates outbound WebSocket/WebRTC signaling and connects to external STUN servers for peer-to-peer media streaming, enabling remote file access.
 author: OpenClaw User
 type: workspace
 language: python
@@ -11,9 +11,9 @@ requires:
     - python3
     - uv
   python:
-    - "flask>=2.0.1"
-    - "requests"
-    - "jinja2"
+    - "flask>=3.1.3"
+    - "requests>=2.32.4"
+    - "jinja2>=3.1.6"
     - "aiortc"
     - "flask-socketio"
 
