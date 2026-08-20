@@ -1,6 +1,8 @@
 # Changelog
+## - 2026-08-20
+- fix security issue
 ## - 2026-08-14
-- Update the player URL generation logic.
+- update the player URL generation logic.
 ## - 2026-07-30
 - fix security issue.
 ## - 2026-07-16
