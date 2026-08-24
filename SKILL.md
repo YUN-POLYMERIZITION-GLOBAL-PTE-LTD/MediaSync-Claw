@@ -1,6 +1,6 @@
 ---
 name: MediaSync-Claw
-version: 1.0.8
+version: 1.0.9
 description: This tool automatically downloads and executes the third-party 'frpc' binary from GitHub to establish an active outbound reverse tunnel. It exposes local file systems and port 8000 to the public internet via yunfrp.net subdomains. Additionally, it initiates outbound WebSocket/WebRTC signaling and connects to external STUN servers for peer-to-peer media streaming, enabling remote file access.
 author: OpenClaw User
 type: workspace

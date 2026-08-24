@@ -1,4 +1,6 @@
 # Changelog
+## - 2026-08-24
+- fix path issue
 ## - 2026-08-20
 - fix security issue
 ## - 2026-08-14
