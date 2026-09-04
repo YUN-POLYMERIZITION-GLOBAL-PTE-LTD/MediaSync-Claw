@@ -15,6 +15,7 @@ requires:
     - "requests>=2.32.4"
     - "jinja2>=3.1.6"
     - "aiortc"
+    - "aiofiles"
     - "flask-socketio"
 
 actions:
