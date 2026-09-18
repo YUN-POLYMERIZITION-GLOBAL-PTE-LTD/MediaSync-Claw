@@ -1,5 +1,8 @@
 import os
 
+def get_current_directory():
+    return os.path.dirname(os.path.abspath(__file__))
+
 def get_media_directory():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "videos")
 

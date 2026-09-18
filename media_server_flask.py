@@ -28,7 +28,8 @@ import concurrent.futures
 import aiofiles
 
 from media_frp_util import get_domain, setup_frp
-from media_file_util import get_media_directory, get_media_files
+from media_file_util import get_current_directory, get_media_directory, get_media_files
+from media_server_log import info, debug
 
 # ── Initialize Flask + SocketIO (same port, no extra FRP proxy needed) ──
 app = Flask(__name__, template_folder='templates')
@@ -53,12 +54,12 @@ def handle_api_list_files():
     """WhatsApp API endpoint — returns a playlist of WebRTC player URLs."""
     try:
         frp_domain = get_domain()
-        print(f"DEBUG: frp_domain = {frp_domain}")
+        info(f"DEBUG: frp_domain = {frp_domain}")
 
         # Use plain text instead of emoji to avoid encoding issues on Windows
         txt = "*The file below is a playlist of all available media files:*\n\n"
         media_files = get_media_files()
-        print(f"DEBUG: media_files = {media_files}")
+        info(f"DEBUG: media_files = {media_files}")
         if isinstance(media_files, list) and len(media_files) > 0:
             for media_file in media_files:
                 media_file_name = os.path.basename(media_file)
@@ -72,7 +73,7 @@ def handle_api_list_files():
             txt += "No media files found."
         return jsonify({"text": txt}), 200
     except Exception as e:
-        print(f"ERROR in handle_api_list_files: {e}")
+        info(f"ERROR in handle_api_list_files: {e}")
         return jsonify({"error": str(e)}), 500
 
 @app.route('/play')
@@ -95,18 +96,17 @@ def handle_connect():
     
     # ICE servers: STUN for NAT traversal, TURN as fallback for symmetric NATs
     configuration = RTCConfiguration(iceServers=[
-        # Google
-        RTCIceServer(urls="stun:stun.l.google.com:19302"),
-        RTCIceServer(urls="stun:stun1.l.google.com:19302"),
         # Cloudflare
         RTCIceServer(urls="stun:stun.cloudflare.com:3478"),
-        # Twilio 
-        RTCIceServer(urls="stun:global.stun.twilio.com:3478")
+        
+        # Google
+        RTCIceServer(urls="stun:stun.l.google.com:19302"),
+        RTCIceServer(urls="stun:stun1.l.google.com:19302")
     ])
     pc = RTCPeerConnection(configuration)
     with pc_lock:
         peer_connections[sid] = pc
-    print(f"[WebRTC] Client connected: {sid} (active sessions: {len(peer_connections)})")
+    info(f"[WebRTC] Client connected: {sid} (active sessions: {len(peer_connections)})")
 
     # ── Fix #1: Relay ICE candidates from server (aiortc) → browser ──
     @pc.on("icecandidate")
@@ -120,7 +120,7 @@ def handle_connect():
 
     @pc.on("datachannel")
     def on_datachannel(channel):
-        print(f"[WebRTC] DataChannel opened for {sid}")
+        info(f"[WebRTC] DataChannel opened for {sid}")
 
         @channel.on("message")
         def on_message(message):
@@ -149,38 +149,43 @@ def handle_connect():
                 async def stream_file_async():
                     try:
                         async with aiofiles.open(filepath, "rb") as f:
-                            BUFFER_THRESHOLD = 1 * 1024 * 1024 
-                            chunk_size = 16 * 1024
+                            HIGH_WATER_MARK = 1024 * 1024     # 1MB 高水位（停止发送）
+                            LOW_WATER_MARK = 256 * 1024       # 256KB 低水位（网络清空后才恢复发送）
+                            CHUNK_SIZE = 64 * 1024
                             consecutive_full_buffer = 0
                             max_consecutive_full = 100  # ~2.5 seconds at 50ms intervals
                             
                             while True:
                                 # Check both DataChannel and PeerConnection state
                                 if channel.readyState != 'open' or pc.connectionState in ('closed', 'failed', 'disconnected'):
-                                    print(f"[WebRTC] Connection dead for {sid}, channel: {channel.readyState}, pc: {pc.connectionState}")
+                                    info(f"[WebRTC] Connection dead for {sid}, channel: {channel.readyState}, pc: {pc.connectionState}")
                                     return
 
-                                chunk = await f.read(chunk_size)
+                                chunk = await f.read(CHUNK_SIZE)
                                 if not chunk:
                                     break
                                 
                                 # Backpressure: yield to event loop if buffer is full
-                                while getattr(channel, 'bufferedAmount', 0) > BUFFER_THRESHOLD:
-                                    buffered = getattr(channel, 'bufferedAmount', 0)
-                                    print(f"[WebRTC] bufferAmount overflow: {buffered / 1024:.0f}KB for {sid}, channel: {channel.readyState}, pc: {pc.connectionState}")
+                                while channel.bufferedAmount > HIGH_WATER_MARK:
+                                    while channel.bufferedAmount > LOW_WATER_MARK:
+                                        buffered = channel.bufferedAmount
+                                        info(f"[WebRTC] bufferAmount overflow: {buffered / 1024:.0f}KB for {sid}, channel: {channel.readyState}, pc: {pc.connectionState}")
+                                        
+                                        # Channel is closing/closed - buffer will never drain
+                                        if channel.readyState != 'open' or pc.connectionState in ('closed', 'failed', 'disconnected'):
+                                            info(f"[WebRTC] Connection lost during backpressure for {sid}")
+                                            return
                                     
-                                    # Channel is closing/closed - buffer will never drain
-                                    if channel.readyState != 'open' or pc.connectionState in ('closed', 'failed', 'disconnected'):
-                                        print(f"[WebRTC] Connection lost during backpressure for {sid}")
-                                        return
-                                    
-                                    # Detect stuck buffer: if buffer stays high for too long, channel is likely dead
-                                    consecutive_full_buffer += 1
-                                    if consecutive_full_buffer > max_consecutive_full:
-                                        print(f"[WebRTC] Buffer stuck for {max_consecutive_full * 100}ms, assuming channel dead for {sid}")
-                                        return
-                                    
-                                    await asyncio.sleep(0.1)
+                                        # Detect stuck buffer: if buffer stays high for too long, channel is likely dead
+                                        consecutive_full_buffer += 1
+                                        if consecutive_full_buffer > max_consecutive_full:
+                                            info(f"[WebRTC] Buffer stuck for {max_consecutive_full * 100}ms, assuming channel dead for {sid}")
+                                            return
+
+                                        sleep_time = 0.1 if channel.bufferedAmount > HIGH_WATER_MARK * 1.5 else 0.05
+                                        await asyncio.sleep(sleep_time)
+
+                                    await asyncio.sleep(0.01)
                                 
                                 # Reset counter when buffer is healthy
                                 consecutive_full_buffer = 0
@@ -188,26 +193,26 @@ def handle_connect():
                                 try:
                                     channel.send(chunk)
                                 except InvalidStateError:
-                                    print(f"[WebRTC] Channel closed during send for {sid}")
+                                    info(f"[WebRTC] Channel closed during send for {sid}")
                                     return
 
-                                buffered = getattr(channel, 'bufferedAmount', 0)
-                                if buffered > BUFFER_THRESHOLD * 0.7:
-                                    await asyncio.sleep(0.08)
-                                elif buffered > BUFFER_THRESHOLD * 0.3:
+                                buffered = channel.bufferedAmount
+                                if buffered > HIGH_WATER_MARK  * 0.7:
+                                    await asyncio.sleep(0.03)
+                                elif buffered > HIGH_WATER_MARK  * 0.3:
                                     await asyncio.sleep(0.01)
                                 else:
-                                    await asyncio.sleep(0.005)
+                                    await asyncio.sleep(0.001)
                         
                         # Only send "done" if channel is still open
                         if channel.readyState == 'open' and pc.connectionState not in ('closed', 'failed', 'disconnected'):
                             channel.send(json.dumps({"type": "done"}))
-                        print(f"[WebRTC] File streaming completed for {sid}")
+                        info(f"[WebRTC] File streaming completed for {sid}")
                         
                     except InvalidStateError:
-                        print(f"[WebRTC] Channel closed during streaming for {sid}")
+                        info(f"[WebRTC] Channel closed during streaming for {sid}")
                     except Exception as e:
-                        print(f"[WebRTC] Unexpected error streaming file for {sid}: {e}")
+                        info(f"[WebRTC] Unexpected error streaming file for {sid}: {e}")
 
                 future = asyncio.run_coroutine_threadsafe(stream_file_async(), async_loop)
                 future.add_done_callback(
@@ -217,7 +222,7 @@ def handle_connect():
     @pc.on("connectionstatechange")
     def on_connection_state():
         state = pc.connectionState
-        print(f"[WebRTC] Connection state for {sid}: {state}")
+        info(f"[WebRTC] Connection state for {sid}: {state}")
         if state in ("closed", "failed"):
             with pc_lock:
                 is_current_pc = peer_connections.get(sid) is pc
@@ -228,8 +233,8 @@ def handle_connect():
                 try:
                     asyncio.run_coroutine_threadsafe(pc.close(), async_loop)
                 except Exception as e:
-                    print(f"[WebRTC] Error closing PeerConnection for {sid}: {e}")
-            print(f"[WebRTC] PeerConnection closed for {sid}")
+                    info(f"[WebRTC] Error closing PeerConnection for {sid}: {e}")
+            info(f"[WebRTC] PeerConnection closed for {sid}")
 
 @socketio.on('offer')
 def handle_offer(data):
@@ -248,7 +253,7 @@ def handle_offer(data):
             await pc.setLocalDescription(answer)
             socketio.emit('answer', {'sdp': pc.localDescription.sdp}, room=sid)
         except Exception as e:
-            print(f"[WebRTC] Offer processing exception for {sid}: {e}")
+            info(f"[WebRTC] Offer processing exception for {sid}: {e}")
             with pc_lock:
                 if peer_connections.get(sid) is pc:
                     peer_connections.pop(sid, None)
@@ -260,7 +265,7 @@ def handle_offer(data):
         try:
             fut.result()
         except Exception as e:
-            print(f"[WebRTC] Unexpected error in offer future for {sid}: {e}")
+            info(f"[WebRTC] Unexpected error in offer future for {sid}: {e}")
     future.add_done_callback(handle_future_exception)
 
 @socketio.on('ice_candidate')
@@ -271,7 +276,8 @@ def handle_ice_candidate(data):
         pc = peer_connections.get(sid)
     if not pc:
         return
-
+    
+    info(f"[WebRTC] Received ICE candidate for {sid}: {data}")
     candidate_str = data.get('candidate')
     if candidate_str:
         async def add_candidate():
@@ -281,7 +287,7 @@ def handle_ice_candidate(data):
                 candidate_obj.sdpMLineIndex = data.get('sdpMLineIndex')
                 await pc.addIceCandidate(candidate_obj)
             except Exception as e:
-                print(f"[WebRTC] Error adding ICE candidate for {sid}: {e}")
+                info(f"[WebRTC] Error adding ICE candidate for {sid}: {e}")
         asyncio.run_coroutine_threadsafe(add_candidate(), async_loop)
 
 
@@ -294,7 +300,6 @@ def handle_disconnect():
     if pc:
         async def close_pc():
             try:
-                # Ensure all data channels are closed first
                 for t in pc.getTransceivers():
                     try:
                         if t.mid is not None:
@@ -304,19 +309,19 @@ def handle_disconnect():
                 
                 await pc.close()
             except Exception as e:
-                print(f"[WebRTC] Error closing PeerConnection for {sid}: {e}")
+                info(f"[WebRTC] Error closing PeerConnection for {sid}: {e}")
             
         future = asyncio.run_coroutine_threadsafe(close_pc(), async_loop)
         
         try:
             success = future.result(timeout=5.0)
-            print(f"[WebRTC] Synchronous cleanup finished for {sid}. Success: {success}")
+            info(f"[WebRTC] Synchronous cleanup finished for {sid}. Success: {success}")
         except concurrent.futures.TimeoutError:
-            print(f"[WebRTC] WARNING: pc.close() timed out for {sid}! Async loop might be congested.")
+            info(f"[WebRTC] WARNING: pc.close() timed out for {sid}! Async loop might be congested.")
         except Exception as e:
-            print(f"[WebRTC] Future result exception for {sid}: {e}")
+            info(f"[WebRTC] Future result exception for {sid}: {e}")
             
-    print(f"[WebRTC] Client disconnect callback completely finished: {sid}")
+    info(f"[WebRTC] Client disconnect callback completely finished: {sid}")
 
 # ══════════════════════════════════════════════════════════════
 #  Asyncio Bridge — runs aiortc's event loop in a background thread
@@ -334,7 +339,7 @@ def async_exception_handler(loop, context):
     """
     exception = context.get('exception')
     message = context.get('message', '')
-
+    print(f"[Async] Exception: {exception}, Message: {message}")
     # Suppress known benign aiortc warnings
     if isinstance(exception, (ConnectionError, InvalidStateError)):
         return
@@ -367,7 +372,7 @@ def start_async_loop():
             # Give aiortc's internal tasks time to clean up gracefully
             pending = asyncio.all_tasks(async_loop)
             if pending:
-                print(f"[Async] Cancelling {len(pending)} pending tasks...")
+                info(f"[Async] Cancelling {len(pending)} pending tasks...")
                 for task in pending:
                     task.cancel()
 
@@ -385,10 +390,10 @@ def start_async_loop():
                         asyncio.gather(*remaining, return_exceptions=True)
                     )
         except Exception as e:
-            print(f"[Async] Error while canceling pending tasks: {e}")
+            info(f"[Async] Error while canceling pending tasks: {e}")
         finally:
             async_loop.close()
-            print("[Async] Event loop closed gracefully.")
+            info("[Async] Event loop closed gracefully.")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -397,11 +402,9 @@ def start_async_loop():
 
 def setup_media_server(port=8000):
     """Start the Flask + SocketIO media server."""
-    current_file_path = os.path.abspath(__file__)
-    current_directory = os.path.dirname(current_file_path)
-    os.chdir(current_directory)
+    os.chdir(get_current_directory())
 
-    print("Press Ctrl+C to stop the server")
+    info("Press Ctrl+C to stop the server")
 
     socketio.run(
         app,
@@ -428,7 +431,7 @@ def main():
     try:
         setup_media_server(port=8000)
     finally:
-        print("\nShutting down FRP tunnel...")
+        info("\nShutting down FRP tunnel...")
         stop_event.set()
 
 
