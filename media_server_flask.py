@@ -282,6 +282,9 @@ def handle_ice_candidate(data):
     if candidate_str:
         async def add_candidate():
             try:
+                while pc.remoteDescription is None:
+                    await asyncio.sleep(0.05)
+                
                 candidate_obj = candidate_from_sdp(candidate_str)
                 candidate_obj.sdpMid = data.get('sdpMid')
                 candidate_obj.sdpMLineIndex = data.get('sdpMLineIndex')
@@ -303,7 +306,7 @@ def handle_disconnect():
                 for t in pc.getTransceivers():
                     try:
                         if t.mid is not None:
-                            t.stop()
+                            await t.stop()
                     except Exception:
                         pass
                 
@@ -339,7 +342,7 @@ def async_exception_handler(loop, context):
     """
     exception = context.get('exception')
     message = context.get('message', '')
-    print(f"[Async] Exception: {exception}, Message: {message}")
+    info(f"[Async] Exception: {exception}, Message: {message}")
     # Suppress known benign aiortc warnings
     if isinstance(exception, (ConnectionError, InvalidStateError)):
         return

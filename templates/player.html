@@ -93,7 +93,7 @@
             });
 
             // 3. Create ordered DataChannel for reliable media delivery
-            const dc = pc.createDataChannel('media', { ordered: false });
+            const dc = pc.createDataChannel('media', { ordered: true });
             dc.binaryType = 'arraybuffer';
 
             // 4. Collect binary chunks from DataChannel into a Blob

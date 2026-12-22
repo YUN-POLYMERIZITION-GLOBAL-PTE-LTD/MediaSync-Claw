@@ -215,23 +215,24 @@ def setup_frp_and_keep_alive(port=8000, frp_config=None, stop_event=None):
 
         frp_process = subprocess.Popen(
             [frpc_path, '-c', resolved_config],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             shell=False)
+
+        backoff = 1
         while not (stop_event and stop_event.is_set()):
             poll_result = frp_process.poll()
 
             if poll_result is not None:
                 if stop_event and stop_event.is_set():
                     break
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
                 frp_process = subprocess.Popen(
                     [frpc_path, '-c', resolved_config],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
                     shell=False)
                 continue
 
             time.sleep(1)
+            backoff = 1
     except Exception as e:
         print(f"Error: FRP client failed to start: {frpc_path}. Error: {e}")
         print(f"Please ensure {frpc_binary_name} is in the media-file-server directory")
